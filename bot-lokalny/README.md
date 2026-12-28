@@ -10,3 +10,15 @@
 
 Bot odtwarza lokalne pliki. Klucz YouTube pozwala dopasować nazwę pliku także do tytułu pierwszego wyniku wyszukiwania. Gdy kilka nazw pasuje, wpisz pełną nazwę bez rozszerzenia.
 
+
+## Render
+
+W panelu Render wybierz New → Web Service, podłącz repozytorium i wybierz gałąź main.
+- Root Directory — bot-lokalny
+- Runtime — Node
+- Build Command — npm ci
+- Start Command — node bot.cjs
+- Health Check Path — /
+- Environment — ustaw NODE_VERSION na 24.24.0, DISCORD_TOKEN i SERVER_ID. Opcjonalnie dodaj YOUTUBE_API_KEY.
+
+Na Discordzie wybierz /play i opcję plik, aby wysłać nagranie. Opcja tytul przeszukuje folder muzyka na serwerze. Darmowy Web Service może zasnąć po 15 minutach bez ruchu przychodzącego. Otwórz adres usługi w przeglądarce, żeby ją obudzić.

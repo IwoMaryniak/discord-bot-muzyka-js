@@ -9,7 +9,8 @@ const sessions = new Map()
 const client = new Client({intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildVoiceStates]})
 const commands = [
   new SlashCommandBuilder().setName('play').setDescription('Odtwórz utwór lub dodaj go do kolejki')
-    .addStringOption(o => o.setName('tytul').setDescription('Tytuł utworu').setRequired(true).setMaxLength(150)),
+    .addStringOption(o => o.setName('tytul').setDescription('Tytuł utworu').setMaxLength(150))
+    .addAttachmentOption(o => o.setName('plik').setDescription('Plik audio z Discorda')),
   new SlashCommandBuilder().setName('skip').setDescription('Pomiń utwór'),
   new SlashCommandBuilder().setName('stop').setDescription('Wyczyść kolejkę i rozłącz bota')
 ]
@@ -45,6 +46,7 @@ async function findTrack(query) {
 function close(session) {
   if (sessions.get(session.id) !== session) return
   sessions.delete(session.id)
+  session.abort?.abort()
   session.process?.kill()
   session.player.stop(true)
   session.connection.destroy()
@@ -52,12 +54,22 @@ function close(session) {
 
 function next(session) {
   if (sessions.get(session.id) !== session) return
+  session.abort?.abort()
   session.process?.kill()
   const file = session.queue.shift()
   if (!file) return close(session)
-  const process = spawn(ffmpeg,['-nostdin','-loglevel','error','-i',path.join(folder,file),
-    '-vn','-f','s16le','-ar','48000','-ac','2','pipe:1'],{stdio:['ignore','pipe','inherit'],windowsHide:true})
+  const process = spawn(ffmpeg,['-nostdin','-loglevel','error','-i',file.url ? 'pipe:0' : path.join(folder,file.name),
+    '-vn','-f','s16le','-ar','48000','-ac','2','pipe:1'],{stdio:[file.url ? 'pipe' : 'ignore','pipe','inherit'],windowsHide:true})
   session.process = process
+  if (file.url) {
+    const controller = new AbortController()
+    session.abort = controller
+    fetch(file.url,{signal:controller.signal,redirect:'error'}).then(response => {
+      if (!response.ok || !response.body) throw Error('Błąd pobierania pliku')
+      return require('node:stream/promises').pipeline(
+        require('node:stream').Readable.fromWeb(response.body),process.stdin)
+    }).catch(() => process.kill())
+  }
   process.on('error', err => {
     console.error(err.message)
     if (session.process === process) close(session)
@@ -80,13 +92,18 @@ async function handle(i) {
     session.player.stop(true)
     return 'Pominięto utwór.'
   }
-  const file = await findTrack(i.options.getString('tytul'))
+  const upload = i.options.getAttachment('plik')
+  const query = i.options.getString('tytul')
+  if (Boolean(upload) === Boolean(query)) return 'Podaj tytuł albo załącz plik.'
+  if (upload && !upload.contentType?.startsWith('audio/')) return 'Wybierz plik audio.'
+  const name = upload?.name ?? await findTrack(query)
+  const file = name && {name,url:upload?.url}
   if (!file) return 'Dodaj plik do folderu muzyka lub podaj dokładniejszy tytuł.'
   session = sessions.get(id)
   if (session) {
     if (session.channel !== channel.id) return 'Bot gra już na innym kanale.'
     session.queue.push(file)
-    return 'Dodano do kolejki • ' + file
+    return 'Dodano do kolejki • ' + file.name
   }
   const connection = voice.joinVoiceChannel({guildId:id,channelId:channel.id,adapterCreator:i.guild.voiceAdapterCreator})
   const player = voice.createAudioPlayer()
@@ -100,7 +117,7 @@ async function handle(i) {
   try {
     await voice.entersState(connection,voice.VoiceConnectionStatus.Ready,15000)
     next(session)
-    return 'Gram • ' + file
+    return 'Gram • ' + file.name
   } catch {
     close(session)
     return 'Nie udało się połączyć. Sprawdź uprawnienia bota na kanale.'
@@ -119,7 +136,13 @@ client.on('interactionCreate', async i => {
 })
 if (require.main === module) {
   const {DISCORD_TOKEN, SERVER_ID} = process.env
-  if (!DISCORD_TOKEN || !SERVER_ID) throw Error('Uzupełnij plik .env')
+  if (!DISCORD_TOKEN || !SERVER_ID) throw Error('Ustaw DISCORD_TOKEN i SERVER_ID')
+  if (process.env.PORT) {
+    require('node:http').createServer((req,res) => {
+      res.writeHead(client.isReady() ? 200 : 503)
+      res.end(client.isReady() ? 'OK' : 'Connecting')
+    }).listen(Number(process.env.PORT),'0.0.0.0')
+  }
   client.once('clientReady',async () => {
     try {
       const guild = await client.guilds.fetch(SERVER_ID)

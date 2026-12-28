@@ -10,10 +10,12 @@ const token = process.env.TOKEN_BOTA?.trim();
 if (!token) throw new Error('Brak zmiennej TOKEN_BOTA');
 const client = new Client({ intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildVoiceStates] });
 const queues = new Map();
+const libraries = new Map();
 const command = new SlashCommandBuilder()
     .setName('play')
-    .setDescription('Odtwórz przesłany plik audio lub dodaj go do kolejki')
-    .addAttachmentOption(option => option.setName('plik').setDescription('Plik audio').setRequired(true));
+    .setDescription('Odtwórz plik audio lub znajdź wcześniej dodane nagranie')
+    .addAttachmentOption(option => option.setName('plik').setDescription('Plik audio'))
+    .addStringOption(option => option.setName('piosenka').setDescription('Tytuł lub link do dodanego pliku'));
 
 createServer((req, res) => {
     res.writeHead(client.isReady() ? 200 : 503, { 'Content-Type': 'text/plain' });
@@ -75,8 +77,20 @@ client.on('interactionCreate', async interaction => {
         if (!channel.permissionsFor(interaction.guild.members.me)?.has([PermissionFlagsBits.Connect, PermissionFlagsBits.Speak])) {
             return interaction.editReply('Potrzebuję uprawnień do łączenia się i mówienia na tym kanale.');
         }
-        const file = interaction.options.getAttachment('plik', true);
-        if (!file.contentType?.startsWith('audio/')) return interaction.editReply('Wybierz plik audio.');
+        const upload = interaction.options.getAttachment('plik');
+        const query = interaction.options.getString('piosenka')?.trim();
+        if (Boolean(upload) === Boolean(query)) {
+            return interaction.editReply('Podaj jeden plik albo tytuł lub link do wcześniej dodanego pliku.');
+        }
+        if (upload && !upload.contentType?.startsWith('audio/')) {
+            return interaction.editReply('Wybierz plik audio.');
+        }
+        const library = libraries.get(interaction.guildId) || new Map();
+        const title = query?.toLocaleLowerCase('pl');
+        const file = upload || [...library.values()].find(item =>
+            item.url === query || item.name.toLocaleLowerCase('pl').replace(/\.[^.]+$/, '') === title
+        );
+        if (!file) return interaction.editReply('Nie znaleziono pliku w bibliotece tego serwera.');
         let queue = queues.get(interaction.guildId);
         if (queue && queue.connection.joinConfig.channelId !== channel.id) {
             return interaction.editReply('Bot jest już na innym kanale głosowym.');
@@ -96,6 +110,11 @@ client.on('interactionCreate', async interaction => {
             player.on(AudioPlayerStatus.Idle, () => playNext(queue));
         }
         clearTimeout(queue.timer);
+        if (upload) {
+            library.set(upload.id, upload);
+            if (library.size > 100) library.delete(library.keys().next().value);
+            libraries.set(interaction.guildId, library);
+        }
         queue.files.push(file);
         const queued = queue.busy;
         if (!queued) {

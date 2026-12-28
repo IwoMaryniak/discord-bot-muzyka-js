@@ -1,149 +1,115 @@
-const { Client, GatewayIntentBits, REST, Routes, SlashCommandBuilder } = require('discord.js');
-const { joinVoiceChannel, createAudioPlayer, createAudioResource, AudioPlayerStatus } = require('@discordjs/voice');
-const play = require('play-dl');
-const fs = require('fs');
-const path = require('path');
+const { Client, GatewayIntentBits, SlashCommandBuilder, PermissionFlagsBits } = require('discord.js');
+const { joinVoiceChannel, createAudioPlayer, createAudioResource, AudioPlayerStatus,
+    VoiceConnectionStatus, entersState } = require('@discordjs/voice');
+const { createServer } = require('node:http');
+const { Readable } = require('node:stream');
+const fs = require('node:fs');
+const path = require('node:path');
 
-const TOKEN = process.env.TOKEN_BOTA;
-const CLIENT_ID = process.env.ID_BOTA;
+const token = process.env.TOKEN_BOTA?.trim();
+if (!token) throw new Error('Brak zmiennej TOKEN_BOTA');
+const client = new Client({ intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildVoiceStates] });
+const queues = new Map();
+const command = new SlashCommandBuilder()
+    .setName('play')
+    .setDescription('Odtwórz przesłany plik audio lub dodaj go do kolejki')
+    .addAttachmentOption(option => option.setName('plik').setDescription('Plik audio').setRequired(true));
 
-const client = new Client({
-    intents: [
-        GatewayIntentBits.Guilds,
-        GatewayIntentBits.GuildVoiceStates,
-        GatewayIntentBits.GuildMessages
-    ]
+createServer((req, res) => {
+    res.writeHead(client.isReady() ? 200 : 503, { 'Content-Type': 'text/plain' });
+    res.end(client.isReady() ? 'OK' : 'Connecting');
+}).listen(Number(process.env.PORT || 10000), '0.0.0.0');
+
+client.once('clientReady', async () => {
+    console.log('Bot połączony z Discordem');
+    try {
+        await client.application.commands.set([command.toJSON()]);
+        console.log('Zarejestrowano /play');
+    } catch (error) {
+        console.error('Rejestracja /play:', error.code);
+    }
+    const avatarPath = path.join(__dirname, 'avatar.gif');
+    if (fs.existsSync(avatarPath) && !client.user.avatar) {
+        await client.user.setAvatar(fs.readFileSync(avatarPath)).catch(() => console.warn('Błąd awatara'));
+    }
 });
 
-const queues = new Map();
+function closeQueue(queue) {
+    if (queues.get(queue.guildId) !== queue) return;
+    queues.delete(queue.guildId);
+    clearTimeout(queue.timer);
+    queue.player.stop(true);
+    if (queue.connection.state.status !== VoiceConnectionStatus.Destroyed) queue.connection.destroy();
+}
 
-const commands = [
-    new SlashCommandBuilder()
-        .setName('play')
-        .setDescription('Puszcza muzykę z YT/Spotify lub dodaje do kolejki')
-        .addStringOption(option => 
-            option.setName('piosenka')
-                .setDescription('Nazwa piosenki, link YT lub link Spotify')
-                .setRequired(true))
-].map(command => command.toJSON());
-
-const rest = new REST({ version: '10' }).setToken(TOKEN);
-
-(async () => {
-    try {
-        console.log('Rejestrowanie komend...');
-        await rest.put(Routes.applicationCommands(CLIENT_ID), { body: commands });
-        console.log('Komendy zarejestrowane!');
-    } catch (error) {
-        console.error(error);
-    }
-})();
-
-async function playSong(guildId, queue) {
-    if (!queue || queue.songs.length === 0) {
-        setTimeout(() => {
-            if (queue && queue.songs.length === 0) {
-                queue.connection.destroy();
-                queues.delete(guildId);
-            }
-        }, 180000); // 3 minuty bezczynności i wychodzi
+async function playNext(queue) {
+    if (queues.get(queue.guildId) !== queue) return;
+    const file = queue.files.shift();
+    if (!file) {
+        queue.busy = false;
+        queue.timer = setTimeout(() => closeQueue(queue), 180000);
         return;
     }
-
-    const song = queue.songs[0];
     try {
-        let stream = await play.stream(song.url);
-        const resource = createAudioResource(stream.stream, { inputType: stream.type });
-        queue.player.play(resource);
-        queue.textChannel.send(`🎶 Teraz gram: **${song.title}**`);
+        await entersState(queue.connection, VoiceConnectionStatus.Ready, 20000);
+        const response = await fetch(file.url, { signal: AbortSignal.timeout(600000) });
+        if (!response.ok || !response.body) throw new Error('Błąd pobierania pliku');
+        if (queues.get(queue.guildId) !== queue) {
+            await response.body.cancel();
+            return;
+        }
+        queue.player.play(createAudioResource(Readable.fromWeb(response.body)));
     } catch (error) {
-        console.error(error);
-        queue.textChannel.send(`❌ Błąd odtwarzania: ${song.title}. Gram następny utwór.`);
-        queue.songs.shift();
-        playSong(guildId, queue);
+        console.error('Błąd odtwarzania:', error.name);
+        if (queue.connection.state.status !== VoiceConnectionStatus.Ready) return closeQueue(queue);
+        await playNext(queue);
     }
 }
 
-client.once('ready', async () => {
-    console.log(`Zalogowano jako ${client.user.tag}!`);
-    const avatarPath = path.join(__dirname, 'Avatar.gif');
-    if (fs.existsSync(avatarPath)) {
-        try {
-            const avatar = fs.readFileSync(avatarPath);
-            await client.user.setAvatar(avatar);
-            console.log('Ustawiono animowany awatar!');
-        } catch (e) {
-            console.log('Profilowe ustawia się raz na jakiś czas (limit Discorda).');
-        }
-    }
-});
-
 client.on('interactionCreate', async interaction => {
-    if (!interaction.isChatInputCommand()) return;
-
-    if (interaction.commandName === 'play') {
+    if (!interaction.isChatInputCommand() || interaction.commandName !== 'play') return;
+    try {
         await interaction.deferReply();
-        const query = interaction.options.getString('piosenka');
-        const voiceChannel = interaction.member.voice.channel;
-
-        if (!voiceChannel) return interaction.editReply('Musisz być na kanale głosowym!');
-
-        let songTitle = "";
-        let songUrl = "";
-
-        try {
-            // Obsługa Spotify (wyszukuje po tytule na YT)
-            if (query.includes('spotify.com')) {
-                if (play.is_valid_vals(query) === 'track') {
-                    let spotData = await play.spotify(query);
-                    const searchResult = await play.search(`${spotData.name} ${spotData.artists[0].name}`, { limit: 1 });
-                    if (searchResult.length === 0) return interaction.editReply('Nie znaleziono utworu ze Spotify na YT.');
-                    songTitle = searchResult[0].title;
-                    songUrl = searchResult[0].url;
-                } else {
-                    return interaction.editReply('Bot obsługuje na razie pojedyncze utwory ze Spotify.');
-                }
-            } else {
-                // Obsługa YouTube i zwykłego tekstu
-                const ytInfo = await play.search(query, { limit: 1 });
-                if (ytInfo.length === 0) return interaction.editReply('Nie znaleziono piosenki.');
-                songTitle = ytInfo[0].title;
-                songUrl = ytInfo[0].url;
-            }
-
-            const song = { title: songTitle, url: songUrl };
-            let serverQueue = queues.get(interaction.guildId);
-
-            if (!serverQueue) {
-                const connection = joinVoiceChannel({
-                    channelId: voiceChannel.id,
-                    guildId: interaction.guildId,
-                    adapterCreator: interaction.guild.voiceAdapterCreator,
-                    selfDeaf: true
-                });
-
-                const player = createAudioPlayer();
-                serverQueue = { textChannel: interaction.channel, connection, player, songs: [] };
-                queues.set(interaction.guildId, serverQueue);
-                serverQueue.songs.push(song);
-                connection.subscribe(player);
-
-                player.on(AudioPlayerStatus.Idle, () => {
-                    serverQueue.songs.shift();
-                    playSong(interaction.guildId, serverQueue);
-                });
-
-                await interaction.editReply(`🎵 Gram teraz: **${song.title}**`);
-                playSong(interaction.guildId, serverQueue);
-            } else {
-                serverQueue.songs.push(song);
-                return interaction.editReply(`➕ Dodano do kolejki: **${song.title}**`);
-            }
-        } catch (err) {
-            console.error(err);
-            await interaction.editReply('Wystąpił błąd podczas przetwarzania komendy.');
+        const channel = interaction.guild?.voiceStates.cache.get(interaction.user.id)?.channel;
+        if (!channel) return interaction.editReply('Najpierw dołącz do kanału głosowego.');
+        if (!channel.permissionsFor(interaction.guild.members.me)?.has([PermissionFlagsBits.Connect, PermissionFlagsBits.Speak])) {
+            return interaction.editReply('Potrzebuję uprawnień do łączenia się i mówienia na tym kanale.');
         }
+        const file = interaction.options.getAttachment('plik', true);
+        if (!file.contentType?.startsWith('audio/')) return interaction.editReply('Wybierz plik audio.');
+        let queue = queues.get(interaction.guildId);
+        if (queue && queue.connection.joinConfig.channelId !== channel.id) {
+            return interaction.editReply('Bot jest już na innym kanale głosowym.');
+        }
+        if (!queue) {
+            const connection = joinVoiceChannel({
+                channelId: channel.id, guildId: interaction.guildId,
+                adapterCreator: interaction.guild.voiceAdapterCreator, selfDeaf: true
+            });
+            const player = createAudioPlayer();
+            queue = { guildId: interaction.guildId, connection, player, files: [], busy: false };
+            queues.set(queue.guildId, queue);
+            connection.subscribe(player);
+            connection.on(VoiceConnectionStatus.Disconnected, () => closeQueue(queue));
+            connection.on('error', () => closeQueue(queue));
+            player.on('error', error => console.error('Błąd odtwarzacza:', error.name));
+            player.on(AudioPlayerStatus.Idle, () => playNext(queue));
+        }
+        clearTimeout(queue.timer);
+        queue.files.push(file);
+        const queued = queue.busy;
+        if (!queued) {
+            queue.busy = true;
+            void playNext(queue);
+        }
+        await interaction.editReply(queued ? 'Dodano plik do kolejki.' : 'Przygotowuję odtwarzanie.');
+    } catch (error) {
+        console.error('Błąd /play:', error.code || error.name);
+        if (interaction.deferred) await interaction.editReply('Nie udało się uruchomić odtwarzania.').catch(() => {});
     }
 });
 
-client.login(TOKEN);
+client.login(token).catch(error => {
+    console.error('Błąd logowania do Discorda:', error.code || error.name);
+    process.exit(1);
+});

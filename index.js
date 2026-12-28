@@ -16,7 +16,7 @@ const client = new Client({
 const queues = new Map();
 const libraries = new Map();
 
-// Lazy load yt-dlp-exec (bot wstanie nawet jak paczki nie ma)
+// Lazy load yt-dlp-exec
 let ytdlp = null;
 function getYtdlp() {
     if (!ytdlp) {
@@ -86,15 +86,32 @@ async function playNext(queue) {
 
         if (item.type === 'youtube') {
             const ytdlp = getYtdlp();
-            const stream = ytdlp.exec(item.url, {
+
+            console.log('Uruchamiam yt-dlp dla:', item.url);
+
+            const process = ytdlp.exec(item.url, {
                 o: '-',
                 q: '',
                 f: 'bestaudio[ext=webm]/bestaudio/best',
                 r: '1M',
-                noPlaylist: true
-            }, { stdio: ['ignore', 'pipe', 'ignore'] });
+                noPlaylist: true,
+                noWarnings: true,
+                noCheckCertificates: true
+            }, { stdio: ['ignore', 'pipe', 'pipe'] });
 
-            resource = createAudioResource(stream.stdout, {
+            process.stderr.on('data', (data) => {
+                console.error('yt-dlp stderr:', data.toString().trim());
+            });
+
+            process.on('error', (err) => {
+                console.error('yt-dlp process error:', err);
+            });
+
+            process.on('close', (code) => {
+                console.log('yt-dlp zakończył się kodem:', code);
+            });
+
+            resource = createAudioResource(process.stdout, {
                 inputType: 'arbitrary'
             });
         } else {
@@ -249,7 +266,7 @@ client.on('interactionCreate', async interaction => {
             void playNext(queue);
         }
 
-        // Komunikat – nie twierdzimy, że już gra
+        // Komunikat
         let replyText;
         if (queued) {
             replyText = 'Dodano do kolejki.';

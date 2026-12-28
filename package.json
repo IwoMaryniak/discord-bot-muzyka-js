@@ -10,5 +10,7 @@
     "discord.js": "14.29.0",
     "@discordjs/voice": "0.19.2",
     "opusscript": "0.0.8"
+    "yt-dlp-exec": "^1.0.0",
+    "ffmpeg-static": "^5.2.0"
   }
 }

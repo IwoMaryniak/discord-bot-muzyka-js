@@ -1,0 +1,5 @@
+node_modules/
+konfiguracja.txt
+.env*
+muzyka/*
+!muzyka/.gitkeep

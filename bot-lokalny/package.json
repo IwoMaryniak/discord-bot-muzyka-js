@@ -1,0 +1,12 @@
+{
+  "dependencies": {
+    "@discordjs/voice": "^0.19.2",
+    "@ffmpeg-installer/ffmpeg": "^1.1.0",
+    "@snazzah/davey": "^0.2.1",
+    "discord.js": "^14.29.0",
+    "opusscript": "^0.0.8"
+  },
+  "scripts": {
+    "start": "node --env-file=konfiguracja.txt bot.cjs"
+  }
+}
